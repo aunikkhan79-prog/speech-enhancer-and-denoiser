@@ -1,5 +1,6 @@
 package com.example.audio
 
+import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
@@ -14,22 +15,32 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.FloatBuffer
+import java.nio.LongBuffer
 import kotlin.coroutines.coroutineContext
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.sqrt
+import kotlin.math.roundToInt
 
 /**
- * Real offline LavaSR v2 ONNX inference engine powered by Microsoft ONNX Runtime Android.
+ * Exception carrying exact bilingual diagnostics + detected ONNX tensor metadata.
+ */
+class LavaSRDiagnosticException(
+    val userMessageBn: String,
+    val debugDetails: String,
+    cause: Throwable? = null
+) : RuntimeException("$userMessageBn\n$debugDetails", cause)
+
+/**
+ * Offline LavaSR v2 standalone `enhancer.onnx` engine (56.5 MB, Vocos backend,
+ * e.g. from https://huggingface.co/stellars/velvet-voice-small-onnx).
  *
- * Supports:
- * 1) Single end-to-end waveform `.onnx` model (input `[N]`, `[1, N]`, or `[1, 1, N]` -> 48 kHz waveform).
- * 2) Split LavaSR v2 Vocos ONNX pipeline (`enhancer_backbone.onnx` + optional `enhancer_spec_head.onnx`
- *    + optional `.onnx.data` external weights sidecar files).
- * 3) Optional UL-UNAS / custom denoiser `.onnx` (`denoiser_core_legacy_fixed63.onnx` or waveform denoiser)
- *    run at 16 kHz prior to bandwidth extension.
- *
- * Strictly zero fake/mock audio processing: throws a clear Bengali diagnostic if no valid ONNX model is loaded.
+ * - Single `.onnx` file cached locally in internal app storage (no sidecar files required).
+ * - Dynamically inspects `session.inputInfo`, `session.inputNames`, and `session.outputNames`.
+ * - Resamples input chunks to 24 kHz (or detected sample rate) for `enhancer.onnx`.
+ * - Reconstructs clean 48 kHz mono PCM via ISTFT + 12 kHz frequency-domain crossover merge
+ *   (low-band from resampled 48 kHz signal + high-band from predicted magnitude & phase).
+ * - Streams overlapping chunks on Dispatchers.Default to stay safe on 4 GB RAM phones.
  */
 class LavaSRProcessor(private val context: Context) {
 
@@ -39,150 +50,119 @@ class LavaSRProcessor(private val context: Context) {
     private val outputDir: File
         get() = File(context.filesDir, "enhanced").apply { mkdirs() }
 
+    private val cachedModelFile: File
+        get() = File(modelDir, "enhancer.onnx")
+
+    private val metaFile: File
+        get() = File(modelDir, "enhancer.meta")
+
     private val ortEnv: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
 
     private var enhancerSession: OrtSession? = null
-    private var specHeadSession: OrtSession? = null
-    private var denoiserSession: OrtSession? = null
+    private var modelInfo: ModelInfo? = null
 
     private var currentBackend: ExecutionBackend = ExecutionBackend.CPU
     private var activeBackendLabel: String = "CPU"
     private var currentThreads: Int = 2
 
-    private val slotMetadata = mutableMapOf<ModelSlot, ModelSlotInfo>()
-
-    private fun slotFileName(slot: ModelSlot): String = when (slot) {
-        ModelSlot.ENHANCER -> "enhancer_model.onnx"
-        ModelSlot.SPEC_HEAD -> "enhancer_spec_head.onnx"
-        ModelSlot.DENOISER -> "denoiser_model.onnx"
-    }
-
-    private fun metaFile(slot: ModelSlot): File = File(modelDir, "${slot.filePrefix}.meta")
-
     /**
-     * Restores previously imported `.onnx` models from internal app storage on app launch.
+     * Loads previously cached standalone `enhancer.onnx` from internal storage.
      */
-    suspend fun loadCachedModels(
+    suspend fun loadCachedModel(
         backend: ExecutionBackend = ExecutionBackend.CPU,
         cpuThreads: Int = 2
     ): ModelRegistryState = withContext(Dispatchers.IO) {
         currentBackend = backend
         currentThreads = cpuThreads.coerceIn(1, 4)
 
-        closeAllSessions()
-        slotMetadata.clear()
+        closeSession()
+        modelInfo = null
 
-        for (slot in ModelSlot.entries) {
-            val file = findExistingSlotFile(slot)
-            if (file != null && file.exists() && file.length() > 0L) {
-                runCatching {
-                    val session = createSession(file, backend, currentThreads)
-                    assignSession(slot, session)
-                    val displayName = readSavedDisplayName(slot) ?: file.name
-                    val sidecar = findSidecarFile(file)
-                    slotMetadata[slot] = inspectSession(slot, displayName, file, sidecar, session)
-                }
-            }
+        val targetFile = cachedModelFile
+        if (!targetFile.exists() || targetFile.length() <= 0L) {
+            return@withContext buildState()
         }
-        buildState()
+
+        return@withContext try {
+            val session = createSession(targetFile, backend, currentThreads)
+            enhancerSession = session
+            val displayName = readSavedDisplayName() ?: targetFile.name
+            val inspected = inspectSession(displayName, targetFile, session)
+            modelInfo = inspected
+            buildState()
+        } catch (e: Exception) {
+            val diag = "${e::class.java.simpleName}: ${e.localizedMessage ?: e.message ?: "Unknown error"}"
+            buildState(
+                statusMessage = "ক্যাশড মডেল লোড ব্যর্থ হয়েছে",
+                lastErrorDebug = diag
+            )
+        }
     }
 
     /**
-     * Imports an `.onnx` model (and optional `.onnx.data` sidecar selected together via SAF)
-     * into local app storage so the APK stays small and users only import once.
+     * Copies a single standalone `.onnx` file selected by the user into app storage
+     * and validates it immediately by opening an `OrtSession` and inspecting tensor metadata.
      */
-    suspend fun importModelUris(
-        slot: ModelSlot,
-        uris: List<Uri>
-    ): Result<ModelRegistryState> = withContext(Dispatchers.IO) {
+    suspend fun importModelUri(uri: Uri): Result<ModelRegistryState> = withContext(Dispatchers.IO) {
         runCatching {
-            if (uris.isEmpty()) error("কোনো ফাইল নির্বাচন করা হয়নি")
-
-            val items = uris.map { uri -> uri to queryDisplayName(uri) }
-            val onnxEntry = items.firstOrNull { it.second.endsWith(".onnx", ignoreCase = true) }
-                ?: error("দয়া করে একটি বৈধ .onnx মডেল ফাইল নির্বাচন করুন")
-            val dataEntry = items.firstOrNull {
-                it.second.endsWith(".onnx.data", ignoreCase = true) ||
-                    it.second.endsWith(".data", ignoreCase = true)
+            val displayName = queryDisplayName(uri)
+            if (!displayName.endsWith(".onnx", ignoreCase = true)) {
+                throw LavaSRDiagnosticException(
+                    userMessageBn = "দয়া করে একটি বৈধ একক .onnx ফাইল (যেমন enhancer.onnx) নির্বাচন করুন।",
+                    debugDetails = "Selected file: $displayName (expected *.onnx)"
+                )
             }
 
-            // Preserve original filename when possible so internal ONNX external-data references match!
-            val safeOnnxName = sanitizeFileName(onnxEntry.second)
-            val destOnnx = File(modelDir, safeOnnxName)
-            // Remove older file mapped to this slot
-            findExistingSlotFile(slot)?.let { old ->
-                if (old.absolutePath != destOnnx.absolutePath) {
-                    findSidecarFile(old)?.delete()
+            closeSession()
+            modelInfo = null
+
+            // Clean any obsolete split-model cache files left over from older versions
+            modelDir.listFiles()?.forEach { old ->
+                if (old.name != "enhancer.onnx" && old.name != "enhancer.meta") {
                     old.delete()
                 }
             }
 
-            // Close existing session for this slot before overwriting
-            closeSessionForSlot(slot)
+            val tmpFile = File(modelDir, "enhancer_tmp.onnx")
+            copyUriToFile(uri, tmpFile)
 
-            // Copy .onnx file via streaming buffer (safe for 4 GB RAM phones)
-            copyUriToFile(onnxEntry.first, destOnnx)
-
-            // Copy optional .onnx.data sidecar with its exact filename so ONNX Runtime resolves external tensors
-            var sidecarFile: File? = null
-            if (dataEntry != null) {
-                val safeDataName = sanitizeFileName(dataEntry.second)
-                sidecarFile = File(modelDir, safeDataName)
-                copyUriToFile(dataEntry.first, sidecarFile)
-            }
-
-            // Validate by actually creating an OrtSession
             val session = try {
-                createSession(destOnnx, currentBackend, currentThreads)
+                createSession(tmpFile, currentBackend, currentThreads)
             } catch (e: Exception) {
-                destOnnx.delete()
-                sidecarFile?.delete()
-                throw IllegalStateException(
-                    "ONNX মডেল লোড করা যায়নি (${onnxEntry.second}): ${e.localizedMessage ?: "অজানা ত্রুটি"}" +
-                        if (sidecarFile == null) "\nটিপ: মডেলের সাথে .onnx.data ফাইল থাকলে একসাথে নির্বাচন করুন।" else ""
+                tmpFile.delete()
+                val debug = buildString {
+                    appendLine("File: $displayName")
+                    appendLine("Size: ${tmpFile.length()} bytes")
+                    append("Error: ${e::class.java.simpleName}: ${e.localizedMessage ?: e.message ?: "Unknown error"}")
+                }
+                throw LavaSRDiagnosticException(
+                    userMessageBn = "ONNX মডেল লোড করা যায়নি ($displayName)। এটি বৈধ standalone enhancer.onnx কি না যাচাই করুন।",
+                    debugDetails = debug,
+                    cause = e
                 )
             }
 
-            assignSession(slot, session)
-            saveSlotPointer(slot, destOnnx.name, onnxEntry.second)
-            val effectiveSidecar = sidecarFile ?: findSidecarFile(destOnnx)
-            slotMetadata[slot] = inspectSession(slot, onnxEntry.second, destOnnx, effectiveSidecar, session)
+            if (cachedModelFile.exists()) cachedModelFile.delete()
+            if (!tmpFile.renameTo(cachedModelFile)) {
+                tmpFile.copyTo(cachedModelFile, overwrite = true)
+                tmpFile.delete()
+            }
 
-            buildState(statusMessage = "${onnxEntry.second} সফলভাবে ইমপোর্ট ও ক্যাশ করা হয়েছে")
+            enhancerSession = session
+            saveDisplayName(displayName)
+            val inspected = inspectSession(displayName, cachedModelFile, session)
+            modelInfo = inspected
+
+            buildState(statusMessage = "$displayName সফলভাবে লোড ও ক্যাশ হয়েছে")
         }
     }
 
-    /**
-     * Imports a standalone `.onnx.data` sidecar file and attaches it to an existing model slot.
-     */
-    suspend fun attachSidecarData(slot: ModelSlot, uri: Uri): Result<ModelRegistryState> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val name = sanitizeFileName(queryDisplayName(uri))
-                val target = File(modelDir, name)
-                copyUriToFile(uri, target)
-
-                val onnxFile = findExistingSlotFile(slot)
-                    ?: error("আগে এই স্লটের .onnx ফাইল ইমপোর্ট করুন")
-
-                closeSessionForSlot(slot)
-                val session = createSession(onnxFile, currentBackend, currentThreads)
-                assignSession(slot, session)
-                val displayName = readSavedDisplayName(slot) ?: onnxFile.name
-                slotMetadata[slot] = inspectSession(slot, displayName, onnxFile, target, session)
-                buildState(statusMessage = "$name যুক্ত করা হয়েছে")
-            }
-        }
-
-    suspend fun removeModel(slot: ModelSlot): ModelRegistryState = withContext(Dispatchers.IO) {
-        closeSessionForSlot(slot)
-        findExistingSlotFile(slot)?.let { file ->
-            findSidecarFile(file)?.delete()
-            file.delete()
-        }
-        metaFile(slot).delete()
-        slotMetadata.remove(slot)
-        buildState(statusMessage = "${slot.titleBn} সরানো হয়েছে")
+    suspend fun removeModel(): ModelRegistryState = withContext(Dispatchers.IO) {
+        closeSession()
+        modelInfo = null
+        if (cachedModelFile.exists()) cachedModelFile.delete()
+        if (metaFile.exists()) metaFile.delete()
+        buildState(statusMessage = "enhancer.onnx মডেল সরানো হয়েছে")
     }
 
     suspend fun updateBackendSettings(
@@ -193,12 +173,12 @@ class LavaSRProcessor(private val context: Context) {
         if (backend == currentBackend && clampedThreads == currentThreads) {
             return@withContext buildState()
         }
-        loadCachedModels(backend, clampedThreads)
+        loadCachedModel(backend, clampedThreads)
     }
 
     /**
-     * Processes [inputInfo] through loaded LavaSR v2 ONNX session(s) in overlapping chunks
-     * on Dispatchers.Default, writing clean 48 kHz mono 16-bit PCM WAV output to disk.
+     * Runs overlapping chunked inference through standalone `enhancer.onnx` on Dispatchers.Default,
+     * reconstructing clean 48 kHz mono 16-bit PCM WAV output via ISTFT + 12 kHz frequency merge.
      */
     suspend fun processAudio(
         inputInfo: AudioInputInfo,
@@ -206,34 +186,37 @@ class LavaSRProcessor(private val context: Context) {
         onProgress: (ProcessingProgress) -> Unit
     ): Result<EnhancedOutputInfo> = withContext(Dispatchers.Default) {
         runCatching {
-            val activeEnhancer = enhancerSession
-                ?: error("কোনো LavaSR v2 ONNX মডেল লোড করা হয়নি। উপরের 'মডেল' বাটন থেকে .onnx ফাইল ইমপোর্ট করুন।")
+            val session = enhancerSession ?: throw LavaSRDiagnosticException(
+                userMessageBn = "কোনো enhancer.onnx মডেল লোড করা হয়নি। উপরের 'মডেল' বাটন থেকে .onnx ফাইল ইমপোর্ট করুন।",
+                debugDetails = "OrtSession is null"
+            )
+            val info = modelInfo ?: inspectSession("enhancer.onnx", cachedModelFile, session)
+                .also { modelInfo = it }
 
             val wavHeader = WavUtils.parseWavHeader(inputInfo.decodedWavFile)
-                ?: error("ইনপুট অডিও WAV হেডার পড়া যায়নি")
+                ?: throw LavaSRDiagnosticException(
+                    userMessageBn = "ইনপুট অডিও WAV হেডার পড়া যায়নি।",
+                    debugDetails = "Invalid WAV file: ${inputInfo.decodedWavFile.absolutePath}"
+                )
 
             val srcRate = wavHeader.sampleRate
             val totalSrcFrames = wavHeader.totalFrames
-            if (totalSrcFrames <= 0L) error("অডিও ফাইল খালি")
+            if (totalSrcFrames <= 0L) {
+                throw LavaSRDiagnosticException(
+                    userMessageBn = "অডিও ফাইল খালি।",
+                    debugDetails = "totalSrcFrames = 0"
+                )
+            }
 
+            val modelInputRate = info.detectedInputRateHz // Default 24_000 Hz for velvet-voice-small-onnx enhancer.onnx
             val startTimeNs = SystemClock.elapsedRealtimeNanos()
             val outName = "LavaSR_${inputInfo.displayName.substringBeforeLast('.')}_48kHz.wav"
                 .replace(Regex("[^a-zA-Z0-9._\\-\\u0980-\\u09FF]"), "_")
             val outWavFile = File(outputDir, "enhanced_output.wav")
             if (outWavFile.exists()) outWavFile.delete()
 
-            val enhancerInputInfo = activeEnhancer.inputInfo.entries.first().value.info as TensorInfo
-            val enhancerShape = enhancerInputInfo.shape
-            val isSpectralMode = detectIsSpectralModel(enhancerShape)
-            val pipelineMode = when {
-                isSpectralMode && specHeadSession != null -> "LavaSR v2 Split (Vocos Backbone + SpecHead)"
-                isSpectralMode -> "LavaSR v2 Backbone (Spectrogram)"
-                else -> "LavaSR v2 ONNX Waveform"
-            }
-
-            // Compute chunking strategy for 4 GB RAM efficiency
-            val chunkSec = if (config.chunkModeEnabled) config.chunkSeconds.coerceIn(2, 12) else 20
-            val overlapSec = if (config.chunkModeEnabled) (config.overlapMs / 1000f).coerceIn(0.1f, 0.5f) else 0.1f
+            val chunkSec = if (config.chunkModeEnabled) config.chunkSeconds.coerceIn(2, 12) else 15
+            val overlapSec = if (config.chunkModeEnabled) (config.overlapMs / 1000f).coerceIn(0.1f, 0.5f) else 0.12f
             val chunkSrcFrames = (srcRate * chunkSec).coerceAtLeast(srcRate)
             val overlapSrcFrames = (srcRate * overlapSec).toInt().coerceAtMost(chunkSrcFrames / 4)
             val hopSrcFrames = (chunkSrcFrames - overlapSrcFrames).coerceAtLeast(srcRate / 2)
@@ -246,7 +229,7 @@ class LavaSRProcessor(private val context: Context) {
 
             val overlapOutFrames = (overlapSrcFrames.toLong() * DspFrontend.VOCOS_SR / srcRate).toInt()
             var pendingTail48k: FloatArray? = null
-            val useDenoiser = config.denoiseEnabled && denoiserSession != null
+            var lastPipelineMode = "LavaSR v2 Standalone (enhancer.onnx • 12 kHz merge)"
 
             StreamingWavWriter(outWavFile, sampleRate = DspFrontend.VOCOS_SR, channels = 1).use { writer ->
                 var chunkIndex = 0
@@ -262,10 +245,10 @@ class LavaSRProcessor(private val context: Context) {
                     onProgress(
                         ProcessingProgress(
                             isProcessing = true,
-                            stageLabelBn = if (useDenoiser) {
-                                "চাঙ্ক ${chunkIndex + 1}/$totalChunks • ডিনয়েজ ও ৪৮ kHz এনহ্যান্স"
+                            stageLabelBn = if (config.denoiseEnabled) {
+                                "চাঙ্ক ${chunkIndex + 1}/$totalChunks • ডিনয়েজ ও 12 kHz মার্জ"
                             } else {
-                                "চাঙ্ক ${chunkIndex + 1}/$totalChunks • ৪৮ kHz এনহ্যান্স চলছে"
+                                "চাঙ্ক ${chunkIndex + 1}/$totalChunks • enhancer.onnx ৪৮ kHz"
                             },
                             progressFraction = chunkIndex.toFloat() / totalChunks.toFloat(),
                             currentChunk = chunkIndex + 1,
@@ -274,7 +257,7 @@ class LavaSRProcessor(private val context: Context) {
                         )
                     )
 
-                    // 1. Read slice directly from disk (never loads entire file into RAM)
+                    // 1. Stream slice directly from disk
                     var monoChunk = WavUtils.readMonoPcm16Slice(
                         inputInfo.decodedWavFile,
                         wavHeader,
@@ -282,35 +265,41 @@ class LavaSRProcessor(private val context: Context) {
                         readCount
                     )
 
-                    // 2. Optional 16 kHz Denoiser ONNX pass
-                    if (useDenoiser && denoiserSession != null) {
-                        val pcm16k = AudioResampler.resample(monoChunk, srcRate, 16_000)
-                        val denoised16k = runDenoiserChunk(denoiserSession!!, pcm16k)
-                        monoChunk = AudioResampler.resample(denoised16k, 16_000, srcRate)
+                    // 2. Resample to model expected sample rate (24 kHz for enhancer.onnx)
+                    var modelInputPcm = AudioResampler.resample(monoChunk, srcRate, modelInputRate)
+
+                    // 3. Optional lightweight spectral denoise before neural enhancement
+                    if (config.denoiseEnabled) {
+                        modelInputPcm = DspFrontend.lightSpectralDenoise(modelInputPcm, modelInputRate)
                     }
 
-                    // 3. Resample reference to 48 kHz
-                    val ref48k = AudioResampler.resample(monoChunk, srcRate, DspFrontend.VOCOS_SR)
-
-                    // 4. Main LavaSR v2 ONNX inference
-                    val enhanced48k = if (isSpectralMode) {
-                        runSpectralEnhancerChunk(
-                            backbone = activeEnhancer,
-                            specHead = specHeadSession,
-                            ref48k = ref48k,
-                            blendRatio = config.spectralBlendRatio
+                    // 4. Run standalone enhancer.onnx + ISTFT + 12 kHz merge
+                    val (enhanced48k, detectedRunMode) = try {
+                        runStandaloneEnhancerChunk(
+                            session = session,
+                            modelInfo = info,
+                            inputPcm = modelInputPcm,
+                            modelInputRate = modelInputRate,
+                            crossoverHz = config.crossoverHz
                         )
-                    } else {
-                        runWaveformEnhancerChunk(
-                            session = activeEnhancer,
-                            inputChunk = monoChunk,
-                            srcRate = srcRate,
-                            ref48k = ref48k
+                    } catch (e: LavaSRDiagnosticException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        val debug = buildString {
+                            appendLine("Exception: ${e::class.java.simpleName}: ${e.localizedMessage ?: e.message ?: "Unknown"}")
+                            appendLine("Chunk: ${chunkIndex + 1}/$totalChunks | srcRate=$srcRate Hz | modelInputRate=$modelInputRate Hz | inputSamples=${modelInputPcm.size}")
+                            append(info.debugSchemaSummary())
+                        }
+                        throw LavaSRDiagnosticException(
+                            userMessageBn = "enhancer.onnx ইনফারেন্স ব্যর্থ হয়েছে (চাঙ্ক ${chunkIndex + 1}/$totalChunks)। নিচের টেনসর তথ্য দেখুন।",
+                            debugDetails = debug,
+                            cause = e
                         )
                     }
+                    lastPipelineMode = detectedRunMode
 
-                    // 5. Seamless raised-cosine overlap-add crossfade between chunks
-                    val mergedOut = if (pendingTail48k != null && overlapOutFrames > 0) {
+                    // 5. Raised-cosine overlap-add crossfade between chunks
+                    if (pendingTail48k != null && overlapOutFrames > 0) {
                         val fadeLen = minOf(overlapOutFrames, pendingTail48k.size, enhanced48k.size)
                         val crossfaded = FloatArray(fadeLen)
                         for (i in 0 until fadeLen) {
@@ -329,9 +318,7 @@ class LavaSRProcessor(private val context: Context) {
                         }
                         pendingTail48k = if (keepTail > 0) {
                             enhanced48k.copyOfRange(bodyEnd, enhanced48k.size)
-                        } else {
-                            null
-                        }
+                        } else null
                     } else {
                         val keepTail = if (!isLastChunk) minOf(overlapOutFrames, enhanced48k.size) else 0
                         val bodyEnd = (enhanced48k.size - keepTail).coerceAtLeast(0)
@@ -340,9 +327,7 @@ class LavaSRProcessor(private val context: Context) {
                         }
                         pendingTail48k = if (keepTail > 0) {
                             enhanced48k.copyOfRange(bodyEnd, enhanced48k.size)
-                        } else {
-                            null
-                        }
+                        } else null
                     }
 
                     chunkIndex++
@@ -350,7 +335,6 @@ class LavaSRProcessor(private val context: Context) {
                     startFrame += hopSrcFrames
                 }
 
-                // Flush any remaining tail
                 pendingTail48k?.let { tail ->
                     if (tail.isNotEmpty()) writer.writeFloatSamples(tail)
                 }
@@ -358,7 +342,10 @@ class LavaSRProcessor(private val context: Context) {
 
             val totalElapsedMs = maxOf(1L, (SystemClock.elapsedRealtimeNanos() - startTimeNs) / 1_000_000L)
             val outHeader = WavUtils.parseWavHeader(outWavFile)
-                ?: error("আউটপুট WAV ফাইল তৈরি করা যায়নি")
+                ?: throw LavaSRDiagnosticException(
+                    userMessageBn = "আউটপুট WAV ফাইল তৈরি করা যায়নি।",
+                    debugDetails = "Output file missing or empty: ${outWavFile.absolutePath}"
+                )
             val outPeaks = WavUtils.extractWaveformPeaks(outWavFile, barCount = 96)
 
             onProgress(
@@ -386,295 +373,370 @@ class LavaSRProcessor(private val context: Context) {
                     inputSampleRate = srcRate,
                     outputSampleRate = DspFrontend.VOCOS_SR,
                     chunkCount = totalChunks,
-                    denoised = useDenoiser,
+                    denoised = config.denoiseEnabled,
                     backendUsed = activeBackendLabel,
-                    pipelineMode = pipelineMode
+                    pipelineMode = lastPipelineMode
                 )
             )
         }
     }
 
     /**
-     * Runs an end-to-end waveform ONNX enhancer supporting [N], [1, N], and [1, 1, N] inputs.
+     * Dynamically feeds the waveform tensor expected by `enhancer.onnx`, runs inference,
+     * inspects actual output names/shapes, and performs ISTFT + 12 kHz frequency merge.
      */
-    private fun runWaveformEnhancerChunk(
+    private fun runStandaloneEnhancerChunk(
         session: OrtSession,
-        inputChunk: FloatArray,
-        srcRate: Int,
-        ref48k: FloatArray
-    ): FloatArray {
-        val entry = session.inputInfo.entries.first()
-        val inputName = entry.key
-        val tensorInfo = entry.value.info as TensorInfo
-        val declaredShape = tensorInfo.shape
+        modelInfo: ModelInfo,
+        inputPcm: FloatArray,
+        modelInputRate: Int,
+        crossoverHz: Float
+    ): Pair<FloatArray, String> {
+        val inputNames = session.inputNames.toList()
+        if (inputNames.isEmpty()) {
+            throw LavaSRDiagnosticException(
+                userMessageBn = "মডেলে কোনো ইনপুট টেনসর পাওয়া যায়নি।",
+                debugDetails = modelInfo.debugSchemaSummary()
+            )
+        }
 
-        // Most E2E speech enhancers take 16 kHz or 48 kHz waveform; prefer 48 kHz if model is LavaSR E2E
-        val feedAudio = ref48k
-        val fixedLength = declaredShape.lastOrNull()?.takeIf { it > 0L }?.toInt()
-        val prepared = if (fixedLength != null && feedAudio.size != fixedLength) {
-            FloatArray(fixedLength).also { dst ->
-                System.arraycopy(feedAudio, 0, dst, 0, minOf(feedAudio.size, fixedLength))
+        // Identify the primary waveform input tensor dynamically
+        val primaryInputName = inputNames.firstOrNull { name ->
+            val lower = name.lowercase()
+            lower.contains("wav") || lower.contains("audio") || lower.contains("signal") || lower.contains("input") || lower.contains("pcm")
+        } ?: inputNames.first()
+
+        val primaryTensorInfo = session.inputInfo[primaryInputName]?.info as? TensorInfo
+            ?: throw LavaSRDiagnosticException(
+                userMessageBn = "প্রাথমিক ইনপুট টেনসরের তথ্য পড়া যায়নি।",
+                debugDetails = "input=$primaryInputName\n${modelInfo.debugSchemaSummary()}"
+            )
+
+        val declaredShape = primaryTensorInfo.shape
+        val fixedLastDim = declaredShape.lastOrNull()?.takeIf { it > 0L }?.toInt()
+        val preparedPcm = if (fixedLastDim != null && inputPcm.size != fixedLastDim) {
+            FloatArray(fixedLastDim).also { dst ->
+                System.arraycopy(inputPcm, 0, dst, 0, minOf(inputPcm.size, fixedLastDim))
             }
         } else {
-            feedAudio
+            inputPcm
         }
 
-        val inputShape = when (declaredShape.size) {
-            1 -> longArrayOf(prepared.size.toLong())
-            3 -> longArrayOf(1L, 1L, prepared.size.toLong())
-            else -> longArrayOf(1L, prepared.size.toLong())
-        }
-
-        OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(prepared), inputShape).use { tensor ->
-            session.run(mapOf(inputName to tensor)).use { results ->
-                val rawOut = extractFloatArray(results.first().value)
-                val trimmed = if (fixedLength != null && rawOut.size >= ref48k.size) {
-                    rawOut.copyOfRange(0, ref48k.size)
-                } else if (rawOut.size != ref48k.size && rawOut.isNotEmpty()) {
-                    // Resample output cleanly to match 48 kHz expected length if model outputs e.g. 16/24/48k ratio
-                    AudioResampler.resample(rawOut, rawOut.size, ref48k.size)
+        val feedShape = when (declaredShape.size) {
+            1 -> longArrayOf(preparedPcm.size.toLong())
+            3 -> {
+                if (declaredShape[1] == 1L || declaredShape[1] < 0L) {
+                    longArrayOf(1L, 1L, preparedPcm.size.toLong())
                 } else {
-                    rawOut
+                    longArrayOf(1L, preparedPcm.size.toLong(), 1L)
                 }
-                return DspFrontend.crossoverBlend(ref48k, trimmed, blendStrength = 0.85f)
             }
+            else -> longArrayOf(1L, preparedPcm.size.toLong())
+        }
+
+        val tensorsToClose = mutableListOf<OnnxTensor>()
+        val feedMap = linkedMapOf<String, OnnxTensor>()
+
+        try {
+            val wavTensor = OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(preparedPcm), feedShape)
+            tensorsToClose.add(wavTensor)
+            feedMap[primaryInputName] = wavTensor
+
+            // Handle optional auxiliary inputs gracefully if a variant exposes sample_rate / length
+            for (name in inputNames) {
+                if (name == primaryInputName) continue
+                val auxInfo = session.inputInfo[name]?.info as? TensorInfo ?: continue
+                val lower = name.lowercase()
+                val scalarVal = when {
+                    lower.contains("sr") || lower.contains("rate") -> modelInputRate.toLong()
+                    lower.contains("len") || lower.contains("size") -> preparedPcm.size.toLong()
+                    else -> continue
+                }
+                val auxTensor = when (auxInfo.type) {
+                    OnnxJavaType.INT64 -> OnnxTensor.createTensor(
+                        ortEnv,
+                        LongBuffer.wrap(longArrayOf(scalarVal)),
+                        if (auxInfo.shape.isEmpty()) longArrayOf() else longArrayOf(1L)
+                    )
+                    OnnxJavaType.FLOAT -> OnnxTensor.createTensor(
+                        ortEnv,
+                        FloatBuffer.wrap(floatArrayOf(scalarVal.toFloat())),
+                        if (auxInfo.shape.isEmpty()) longArrayOf() else longArrayOf(1L)
+                    )
+                    else -> continue
+                }
+                tensorsToClose.add(auxTensor)
+                feedMap[name] = auxTensor
+            }
+
+            session.run(feedMap).use { results ->
+                val observedOutputs = mutableListOf<CapturedOutput>()
+                for ((outName, outValue) in results) {
+                    val tensor = outValue as? OnnxTensor
+                    val shape = tensor?.info?.shape ?: longArrayOf()
+                    val data = extractFloatArray(outValue)
+                    observedOutputs.add(CapturedOutput(outName, shape, data))
+                }
+
+                if (observedOutputs.isEmpty()) {
+                    throw LavaSRDiagnosticException(
+                        userMessageBn = "enhancer.onnx কোনো আউটপুট ফেরত দেয়নি।",
+                        debugDetails = modelInfo.debugSchemaSummary()
+                    )
+                }
+
+                // Expected reference length at 48 kHz
+                val expected48kLen = ((inputPcm.size.toLong() * DspFrontend.VOCOS_SR) / modelInputRate)
+                    .toInt()
+                    .coerceAtLeast(1)
+
+                val reconstructed = reconstructFromOutputs(
+                    outputs = observedOutputs,
+                    fallbackLowBandInput = inputPcm,
+                    modelInputRate = modelInputRate,
+                    expected48kLen = expected48kLen,
+                    crossoverHz = crossoverHz,
+                    modelInfo = modelInfo
+                )
+
+                val trimmed = if (fixedLastDim != null && reconstructed.first.size > expected48kLen) {
+                    reconstructed.first.copyOfRange(0, expected48kLen)
+                } else {
+                    reconstructed.first
+                }
+                return trimmed to reconstructed.second
+            }
+        } finally {
+            tensorsToClose.forEach { runCatching { it.close() } }
         }
     }
 
-    /**
-     * Runs Vocos-based split LavaSR v2 ONNX inference (`enhancer_backbone.onnx` + optional `enhancer_spec_head.onnx`).
-     */
-    private fun runSpectralEnhancerChunk(
-        backbone: OrtSession,
-        specHead: OrtSession?,
-        ref48k: FloatArray,
-        blendRatio: Float
-    ): FloatArray {
-        val backboneInputEntry = backbone.inputInfo.entries.first()
-        val backboneInputName = backboneInputEntry.key
-        val backboneInfo = backboneInputEntry.value.info as TensorInfo
-        val shape = backboneInfo.shape
+    private data class CapturedOutput(
+        val name: String,
+        val shape: LongArray,
+        val data: FloatArray
+    ) {
+        fun describe(): String = "$name ${shape.joinToString("[", "]", transform = Long::toString)} (len=${data.size})"
+    }
 
-        val nMels = when {
-            shape.size == 3 && shape[1] > 0L && shape[1] <= 256L -> shape[1].toInt()
-            shape.size == 3 && shape[2] > 0L && shape[2] <= 256L -> shape[2].toInt()
-            else -> DspFrontend.VOCOS_N_MELS
+    private fun reconstructFromOutputs(
+        outputs: List<CapturedOutput>,
+        fallbackLowBandInput: FloatArray,
+        modelInputRate: Int,
+        expected48kLen: Int,
+        crossoverHz: Float,
+        modelInfo: ModelInfo
+    ): Pair<FloatArray, String> {
+        // Case 1: Single waveform output fallback
+        if (outputs.size == 1) {
+            val single = outputs.first()
+            val outWav = if (single.data.size != expected48kLen && single.data.isNotEmpty()) {
+                AudioResampler.resample(single.data, single.data.size, expected48kLen)
+            } else single.data
+            for (i in outWav.indices) outWav[i] = DspFrontend.softLimit(outWav[i])
+            return outWav to "ONNX Single Waveform → 48 kHz"
         }
-        val channelFirst = !(shape.size == 3 && shape[2] == nMels.toLong() && shape[1] != nMels.toLong())
 
-        val (melFlat, frames) = DspFrontend.computeLogMel(
-            signal48k = ref48k,
-            nFft = DspFrontend.VOCOS_N_FFT,
-            hop = DspFrontend.VOCOS_HOP,
-            nMels = nMels
+        // Identify resampled 48 kHz waveform vs spectrogram (mag & phase) outputs dynamically
+        var resampledOut: CapturedOutput? = null
+        val specCandidates = mutableListOf<CapturedOutput>()
+
+        for (out in outputs) {
+            val lower = out.name.lowercase()
+            val isNamedWave = lower.contains("resamp") || lower.contains("wav") ||
+                lower.contains("audio") || lower.contains("signal") || lower.contains("low")
+            val isNamedSpec = lower.contains("mag") || lower.contains("phase") ||
+                lower.contains("angle") || lower.contains("spec") || lower.contains("amp")
+
+            val effectiveRank = out.shape.count { it > 1L }
+            val hasSpecAxis = out.shape.any { isLikelyStftBins(it) }
+
+            when {
+                isNamedWave && !isNamedSpec -> {
+                    if (resampledOut == null) resampledOut = out else specCandidates.add(out)
+                }
+                isNamedSpec -> specCandidates.add(out)
+                effectiveRank <= 1 && !hasSpecAxis -> {
+                    if (resampledOut == null) resampledOut = out else specCandidates.add(out)
+                }
+                else -> specCandidates.add(out)
+            }
+        }
+
+        // If we got 3+ outputs and still haven't picked resampledOut, pick the one whose size is closest to 48 kHz chunk length
+        if (resampledOut == null && specCandidates.size >= 3) {
+            val closestWave = specCandidates.minByOrNull { abs(it.data.size - expected48kLen) }
+            if (closestWave != null && closestWave.data.size in (expected48kLen / 4)..(expected48kLen * 2)) {
+                resampledOut = closestWave
+                specCandidates.remove(closestWave)
+            }
+        }
+
+        val resampled48k = resampledOut?.data?.takeIf { it.isNotEmpty() } ?: run {
+            AudioResampler.resample(fallbackLowBandInput, modelInputRate, DspFrontend.VOCOS_SR)
+        }
+
+        // Ensure we have a matching pair of (mag, phase) spectrogram tensors
+        if (specCandidates.size < 2) {
+            val debug = buildString {
+                appendLine("Expected (resampled, magnitude, phase) outputs, got:")
+                outputs.forEach { appendLine("  • ${it.describe()}") }
+                append(modelInfo.debugSchemaSummary())
+            }
+            throw LavaSRDiagnosticException(
+                userMessageBn = "মডেল থেকে magnitude এবং phase টেনসর শনাক্ত করা যায়নি।",
+                debugDetails = debug
+            )
+        }
+
+        // Match magnitude vs phase by tensor name first, then by value distribution (magnitude >= 0)
+        val first = specCandidates[0]
+        val second = specCandidates[1]
+        val (magOut, phaseOut) = classifyMagAndPhase(first, second)
+
+        val (mag2d, nFft, frames) = unpackSpectrogram(magOut, modelInfo, outputs)
+        val (phase2d, pNFft, pFrames) = unpackSpectrogram(phaseOut, modelInfo, outputs)
+
+        if (nFft != pNFft || frames <= 0 || pFrames <= 0) {
+            val debug = buildString {
+                appendLine("Magnitude/Phase shape mismatch:")
+                appendLine("  • mag: ${magOut.describe()} -> nFft=$nFft, frames=$frames")
+                appendLine("  • phase: ${phaseOut.describe()} -> nFft=$pNFft, frames=$pFrames")
+                append(modelInfo.debugSchemaSummary())
+            }
+            throw LavaSRDiagnosticException(
+                userMessageBn = "Magnitude এবং Phase স্পেকট্রোগ্রামের আকার মেলেনি।",
+                debugDetails = debug
+            )
+        }
+
+        // Infer hop length accurately from resampled 48 kHz waveform length & STFT frame count
+        val hop = inferHopLength(resampled48k.size, frames, nFft)
+
+        // Perform exact 12 kHz spectral merge (low-band from resampled 48 kHz, high-band from predicted mag/phase) + ISTFT
+        val merged48k = DspFrontend.merge12kHzAndIstft(
+            resampled48k = resampled48k,
+            predMag = mag2d,
+            predPhase = phase2d,
+            nFft = nFft,
+            hop = hop,
+            crossoverHz = crossoverHz
         )
 
-        val feedBuffer = if (channelFirst) {
-            melFlat
-        } else {
-            // Transpose [nMels, frames] -> [frames, nMels]
-            FloatArray(nMels * frames).also { dst ->
-                for (m in 0 until nMels) {
-                    for (t in 0 until frames) {
-                        dst[t * nMels + m] = melFlat[m * frames + t]
-                    }
-                }
-            }
-        }
-        val inputShape = if (channelFirst) {
-            longArrayOf(1L, nMels.toLong(), frames.toLong())
-        } else {
-            longArrayOf(1L, frames.toLong(), nMels.toLong())
-        }
-
-        OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(feedBuffer), inputShape).use { melTensor ->
-            backbone.run(mapOf(backboneInputName to melTensor)).use { bbOut ->
-                val bbValue = bbOut.first().value
-                if (specHead == null) {
-                    // Backbone may directly output waveform or complex spec
-                    val outTensor = bbValue as? OnnxTensor
-                    val outArr = extractFloatArray(bbValue)
-                    val outShape = outTensor?.info?.shape ?: longArrayOf()
-                    if (outShape.size <= 2 || (outShape.size == 3 && outShape[1] == 1L)) {
-                        val aligned = if (outArr.size != ref48k.size && outArr.isNotEmpty()) {
-                            AudioResampler.resample(outArr, outArr.size, ref48k.size)
-                        } else outArr
-                        return DspFrontend.crossoverBlend(ref48k, aligned, blendStrength = blendRatio)
-                    }
-                    error("Split মডেলের জন্য enhancer_spec_head.onnx লোড করা প্রয়োজন")
-                }
-
-                // Pass backbone latent features directly into Spec Head
-                val bbTensor = bbValue as? OnnxTensor
-                    ?: error("Backbone আউটপুট টেনসর পড়া যায়নি")
-                val headInputName = specHead.inputInfo.entries.first().key
-                specHead.run(mapOf(headInputName to bbTensor)).use { headOut ->
-                    val outputs = headOut.map { it.value }
-                    val reconstructed = if (outputs.size >= 2) {
-                        // Separate mag/phase or real/imag heads
-                        val first = extractFloatArray(outputs[0])
-                        val second = extractFloatArray(outputs[1])
-                        reconstructFromDualSpec(first, second, ref48k.size)
-                    } else {
-                        val single = outputs.first()
-                        val st = single as? OnnxTensor
-                        val stShape = st?.info?.shape ?: longArrayOf()
-                        val flat = extractFloatArray(single)
-                        if (stShape.size == 3 && stShape[1] == (DspFrontend.VOCOS_N_FFT + 2).toLong()) {
-                            reconstructFromPackedVocosSpec(flat, stShape[2].toInt(), ref48k.size)
-                        } else if (stShape.size == 3 && stShape[2] == (DspFrontend.VOCOS_N_FFT + 2).toLong()) {
-                            reconstructFromTimeMajorVocosSpec(flat, stShape[1].toInt(), ref48k.size)
-                        } else if (flat.isNotEmpty()) {
-                            if (flat.size != ref48k.size) {
-                                AudioResampler.resample(flat, flat.size, ref48k.size)
-                            } else flat
-                        } else {
-                            ref48k
-                        }
-                    }
-                    return DspFrontend.crossoverBlend(ref48k, reconstructed, blendStrength = blendRatio)
-                }
-            }
-        }
+        val modeLabel = "LavaSR v2 (n_fft=$nFft, hop=$hop, ${(crossoverHz / 1000f).roundToInt()} kHz merge)"
+        return merged48k to modeLabel
     }
 
-    private fun reconstructFromPackedVocosSpec(
-        flat: FloatArray,
-        frames: Int,
-        outLen: Int
-    ): FloatArray {
-        val nBins = DspFrontend.VOCOS_N_FFT / 2 + 1
-        val realBins = Array(frames) { FloatArray(nBins) }
-        val imagBins = Array(frames) { FloatArray(nBins) }
-        for (k in 0 until nBins) {
-            for (t in 0 until frames) {
-                realBins[t][k] = flat[k * frames + t]
-                imagBins[t][k] = flat[(k + nBins) * frames + t]
-            }
+    private fun classifyMagAndPhase(
+        a: CapturedOutput,
+        b: CapturedOutput
+    ): Pair<CapturedOutput, CapturedOutput> {
+        val aName = a.name.lowercase()
+        val bName = b.name.lowercase()
+        if (aName.contains("mag") || aName.contains("amp") || bName.contains("phase") || bName.contains("angle")) {
+            return a to b
         }
-        return DspFrontend.istft(realBins, imagBins, DspFrontend.VOCOS_N_FFT, DspFrontend.VOCOS_HOP, outLen)
+        if (bName.contains("mag") || bName.contains("amp") || aName.contains("phase") || aName.contains("angle")) {
+            return b to a
+        }
+
+        // Heuristic fallback: magnitude tensors are non-negative, phase tensors contain negative radians [-π, π]
+        val sampleCount = minOf(256, a.data.size, b.data.size)
+        var aNeg = 0
+        var bNeg = 0
+        for (i in 0 until sampleCount) {
+            if (a.data[i] < -1e-4f) aNeg++
+            if (b.data[i] < -1e-4f) bNeg++
+        }
+        return if (aNeg <= bNeg) a to b else b to a
     }
 
-    private fun reconstructFromTimeMajorVocosSpec(
-        flat: FloatArray,
-        frames: Int,
-        outLen: Int
-    ): FloatArray {
-        val nBins = DspFrontend.VOCOS_N_FFT / 2 + 1
-        val stride = nBins * 2
-        val realBins = Array(frames) { FloatArray(nBins) }
-        val imagBins = Array(frames) { FloatArray(nBins) }
-        for (t in 0 until frames) {
-            val base = t * stride
-            for (k in 0 until nBins) {
-                realBins[t][k] = flat[base + k]
-                imagBins[t][k] = flat[base + nBins + k]
-            }
-        }
-        return DspFrontend.istft(realBins, imagBins, DspFrontend.VOCOS_N_FFT, DspFrontend.VOCOS_HOP, outLen)
-    }
-
-    private fun reconstructFromDualSpec(
-        magFlat: FloatArray,
-        phaseOrImagFlat: FloatArray,
-        outLen: Int
-    ): FloatArray {
-        val nBins = DspFrontend.VOCOS_N_FFT / 2 + 1
-        val frames = maxOf(1, magFlat.size / nBins)
-        val realBins = Array(frames) { FloatArray(nBins) }
-        val imagBins = Array(frames) { FloatArray(nBins) }
-        for (k in 0 until nBins) {
-            for (t in 0 until frames) {
-                val idx = k * frames + t
-                if (idx < magFlat.size && idx < phaseOrImagFlat.size) {
-                    val m = magFlat[idx]
-                    val p = phaseOrImagFlat[idx]
-                    realBins[t][k] = m * kotlin.math.cos(p)
-                    imagBins[t][k] = m * kotlin.math.sin(p)
-                }
-            }
-        }
-        return DspFrontend.istft(realBins, imagBins, DspFrontend.VOCOS_N_FFT, DspFrontend.VOCOS_HOP, outLen)
-    }
+    private data class UnpackedSpec(
+        val binsByFrame: Array<FloatArray>,
+        val nFft: Int,
+        val frames: Int
+    )
 
     /**
-     * Runs optional denoiser ONNX at 16 kHz. Supports waveform denoiser models and
-     * STFT magnitude-mask denoisers cleanly.
+     * Unpacks a 2D `[nBins, frames]` / `[frames, nBins]` or 3D `[1, nBins, frames]` / `[1, frames, nBins]`
+     * spectrogram tensor into `[frames][nBins]` row-major layout cleanly.
      */
-    private fun runDenoiserChunk(session: OrtSession, pcm16k: FloatArray): FloatArray {
-        return try {
-            val entry = session.inputInfo.entries.first()
-            val inputName = entry.key
-            val info = entry.value.info as TensorInfo
-            val shape = info.shape
-
-            if (shape.size <= 3 && (shape.size < 3 || shape[1] == 1L)) {
-                val fixedLen = shape.lastOrNull()?.takeIf { it > 0L }?.toInt()
-                val prepared = if (fixedLen != null && pcm16k.size != fixedLen) {
-                    FloatArray(fixedLen).also { dst ->
-                        System.arraycopy(pcm16k, 0, dst, 0, minOf(pcm16k.size, fixedLen))
-                    }
-                } else pcm16k
-
-                val feedShape = when (shape.size) {
-                    1 -> longArrayOf(prepared.size.toLong())
-                    3 -> longArrayOf(1L, 1L, prepared.size.toLong())
-                    else -> longArrayOf(1L, prepared.size.toLong())
-                }
-                OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(prepared), feedShape).use { tensor ->
-                    session.run(mapOf(inputName to tensor)).use { results ->
-                        val out = extractFloatArray(results.first().value)
-                        if (out.size >= pcm16k.size) out.copyOfRange(0, pcm16k.size) else pcm16k
-                    }
-                }
-            } else {
-                // Spectrogram / UL-UNAS style STFT denoiser pass (n_fft=512, hop=256)
-                val stft = DspFrontend.stft(pcm16k, nFft = 512, hop = 256)
-                val nBins = 257
-                val fixedFrames = if (shape.size >= 3 && shape[shape.size - 2] > 0L && shape[shape.size - 2] < 200L) {
-                    shape[shape.size - 2].toInt()
-                } else 63
-                val outReal = Array(stft.frames) { i -> stft.realBins[i].copyOf() }
-                val outImag = Array(stft.frames) { i -> stft.imagBins[i].copyOf() }
-
-                var offset = 0
-                while (offset < stft.frames) {
-                    val windowFrames = minOf(fixedFrames, stft.frames - offset)
-                    val magIn = FloatArray(fixedFrames * nBins)
-                    for (t in 0 until windowFrames) {
-                        for (k in 0 until nBins) {
-                            val re = stft.realBins[offset + t][k]
-                            val im = stft.imagBins[offset + t][k]
-                            magIn[t * nBins + k] = sqrt(re * re + im * im)
-                        }
-                    }
-                    val feedShape = when (shape.size) {
-                        4 -> longArrayOf(1L, 1L, fixedFrames.toLong(), nBins.toLong())
-                        3 -> longArrayOf(1L, fixedFrames.toLong(), nBins.toLong())
-                        else -> longArrayOf(1L, fixedFrames.toLong(), nBins.toLong())
-                    }
-                    OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(magIn), feedShape).use { tensor ->
-                        session.run(mapOf(inputName to tensor)).use { results ->
-                            val mask = extractFloatArray(results.first().value)
-                            for (t in 0 until windowFrames) {
-                                for (k in 0 until nBins) {
-                                    val idx = t * nBins + k
-                                    val g = if (idx < mask.size) mask[idx].coerceIn(0f, 1.5f) else 1f
-                                    outReal[offset + t][k] *= g
-                                    outImag[offset + t][k] *= g
-                                }
-                            }
-                        }
-                    }
-                    offset += fixedFrames
-                }
-                DspFrontend.istft(outReal, outImag, 512, 256, pcm16k.size)
-            }
-        } catch (_: Exception) {
-            // If an arbitrary third-party denoiser tensor format doesn't match, gracefully skip denoising
-            // rather than aborting enhancement while keeping real enhancer inference intact.
-            pcm16k
+    private fun unpackSpectrogram(
+        output: CapturedOutput,
+        modelInfo: ModelInfo,
+        allOutputs: List<CapturedOutput>
+    ): UnpackedSpec {
+        val nonBatchDims = output.shape.filter { it > 0L }.let { dims ->
+            if (dims.size >= 3 && dims.first() == 1L) dims.drop(1) else dims
         }
+
+        if (nonBatchDims.size != 2) {
+            val debug = buildString {
+                appendLine("Cannot unpack spectrogram tensor: ${output.describe()}")
+                allOutputs.forEach { appendLine("  • ${it.describe()}") }
+                append(modelInfo.debugSchemaSummary())
+            }
+            throw LavaSRDiagnosticException(
+                userMessageBn = "স্পেকট্রোগ্রাম টেনসরের ডাইমেনশন সমর্থিত নয় (${output.name})।",
+                debugDetails = debug
+            )
+        }
+
+        val d0 = nonBatchDims[0].toInt()
+        val d1 = nonBatchDims[1].toInt()
+        val d0IsBins = isLikelyStftBins(d0.toLong())
+        val d1IsBins = isLikelyStftBins(d1.toLong())
+
+        val freqFirst = when {
+            d0IsBins && !d1IsBins -> true
+            d1IsBins && !d0IsBins -> false
+            else -> d0 <= d1 // Default Vocos layout: [1, nBins, frames]
+        }
+
+        val nBins = if (freqFirst) d0 else d1
+        val frames = if (freqFirst) d1 else d0
+        val nFft = (nBins - 1) * 2
+
+        if (nFft < 128 || (nFft and (nFft - 1)) != 0 || output.data.size < nBins * frames) {
+            val debug = buildString {
+                appendLine("Unsupported STFT bin count: nBins=$nBins (inferred nFft=$nFft), frames=$frames, dataLen=${output.data.size}")
+                appendLine("Output: ${output.describe()}")
+                append(modelInfo.debugSchemaSummary())
+            }
+            throw LavaSRDiagnosticException(
+                userMessageBn = "অনাকাঙ্ক্ষিত STFT ফ্রিকোয়েন্সি বিন সংখ্যা ($nBins) পাওয়া গেছে।",
+                debugDetails = debug
+            )
+        }
+
+        val result = Array(frames) { FloatArray(nBins) }
+        if (freqFirst) {
+            for (k in 0 until nBins) {
+                val rowBase = k * frames
+                for (t in 0 until frames) {
+                    result[t][k] = output.data[rowBase + t]
+                }
+            }
+        } else {
+            for (t in 0 until frames) {
+                val rowBase = t * nBins
+                System.arraycopy(output.data, rowBase, result[t], 0, nBins)
+            }
+        }
+        return UnpackedSpec(result, nFft, frames)
+    }
+
+    private fun isLikelyStftBins(dim: Long): Boolean {
+        return dim == 257L || dim == 513L || dim == 1025L || dim == 2049L
+    }
+
+    private fun inferHopLength(resampledLen: Int, frames: Int, nFft: Int): Int {
+        if (frames <= 1) return (nFft / 4).coerceAtLeast(64)
+        val rawHop = resampledLen.toDouble() / (frames - 1).toDouble()
+        val candidates = listOf(nFft / 8, nFft / 4, nFft / 2, 128, 256, 320, 480, 512, 640, 1024)
+            .filter { it in 64..nFft }
+            .distinct()
+        return candidates.minByOrNull { abs(it - rawHop) } ?: (nFft / 4).coerceAtLeast(64)
     }
 
     private fun extractFloatArray(value: Any?): FloatArray {
@@ -703,14 +765,6 @@ class LavaSRProcessor(private val context: Context) {
         }
     }
 
-    private fun detectIsSpectralModel(shape: LongArray): Boolean {
-        if (shape.size < 3) return false
-        val dim1 = shape[1]
-        val dim2 = shape[2]
-        // Waveform [1, 1, N] has dim1 == 1; spectrogram [1, 80, T] or [1, T, 80] has channel dim > 1
-        return dim1 != 1L && (dim1 in 32..512 || dim2 in 32..512 || dim1 == -1L)
-    }
-
     private fun createSession(
         modelFile: File,
         backend: ExecutionBackend,
@@ -721,7 +775,6 @@ class LavaSRProcessor(private val context: Context) {
             setInterOpNumThreads(1)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
             setMemoryPatternOptimization(true)
-            // Disable aggressive CPU arena caching to reduce peak RSS on 4 GB RAM devices
             setCPUArenaAllocator(false)
         }
 
@@ -732,7 +785,6 @@ class LavaSRProcessor(private val context: Context) {
                 activeBackendLabel = "NNAPI"
                 return session
             } catch (_: Throwable) {
-                // Safely fall back to CPU if device NNAPI doesn't support an op
                 opts.close()
                 val cpuOpts = OrtSession.SessionOptions().apply {
                     setIntraOpNumThreads(threads.coerceIn(1, 4))
@@ -751,99 +803,66 @@ class LavaSRProcessor(private val context: Context) {
     }
 
     private fun inspectSession(
-        slot: ModelSlot,
         displayName: String,
         onnxFile: File,
-        sidecarFile: File?,
         session: OrtSession
-    ): ModelSlotInfo {
-        val inputs = session.inputInfo.entries.mapNotNull { (name, nodeInfo) ->
-            val ti = nodeInfo.info as? TensorInfo ?: return@mapNotNull null
-            TensorDescriptor(name, ti.shape, ti.type.name)
+    ): ModelInfo {
+        val inputs = session.inputNames.map { name ->
+            val node = session.inputInfo[name]
+            val ti = node?.info as? TensorInfo
+            TensorDescriptor(
+                name = name,
+                shape = ti?.shape ?: longArrayOf(),
+                elementType = ti?.type?.name ?: "UNKNOWN"
+            )
         }
-        val outputs = session.outputInfo.entries.mapNotNull { (name, nodeInfo) ->
-            val ti = nodeInfo.info as? TensorInfo ?: return@mapNotNull null
-            TensorDescriptor(name, ti.shape, ti.type.name)
-        }
-        val detectedMode = when (slot) {
-            ModelSlot.ENHANCER -> {
-                val firstShape = inputs.firstOrNull()?.shape ?: longArrayOf()
-                if (detectIsSpectralModel(firstShape)) "Vocos Spectrogram Backbone" else "End-to-End Waveform"
-            }
-            ModelSlot.SPEC_HEAD -> "Vocos Spectral Head"
-            ModelSlot.DENOISER -> {
-                val firstShape = inputs.firstOrNull()?.shape ?: longArrayOf()
-                if (firstShape.size >= 3 && firstShape[1] != 1L) "UL-UNAS STFT Denoiser" else "Waveform Denoiser"
-            }
+        val outputs = session.outputNames.map { name ->
+            val node = session.outputInfo[name]
+            val ti = node?.info as? TensorInfo
+            TensorDescriptor(
+                name = name,
+                shape = ti?.shape ?: longArrayOf(),
+                elementType = ti?.type?.name ?: "UNKNOWN"
+            )
         }
 
-        val totalSize = onnxFile.length() + (sidecarFile?.length() ?: 0L)
-        return ModelSlotInfo(
-            slot = slot,
+        // Infer expected sample rate from input tensor name hints if present; default 24 kHz for velvet-voice-small-onnx enhancer.onnx
+        val primaryInName = inputs.firstOrNull()?.name?.lowercase().orEmpty()
+        val inferredRate = when {
+            primaryInName.contains("16k") -> 16_000
+            primaryInName.contains("48k") -> 48_000
+            primaryInName.contains("24k") -> 24_000
+            else -> 24_000
+        }
+
+        val modeLabel = when {
+            outputs.size >= 3 -> "LavaSR v2 Vocos (resampled + mag + phase → 12 kHz merge)"
+            outputs.size == 2 -> "LavaSR v2 Spectrogram (mag + phase → 12 kHz merge)"
+            else -> "Standalone Waveform Enhancer"
+        }
+
+        return ModelInfo(
             fileName = displayName,
-            sizeBytes = totalSize,
-            hasExternalData = sidecarFile != null && sidecarFile.exists(),
-            externalDataName = sidecarFile?.name,
+            sizeBytes = onnxFile.length(),
             inputs = inputs,
             outputs = outputs,
-            detectedModeLabel = detectedMode
+            detectedInputRateHz = inferredRate,
+            detectedModeLabel = modeLabel
         )
     }
 
-    private fun assignSession(slot: ModelSlot, session: OrtSession) {
-        when (slot) {
-            ModelSlot.ENHANCER -> enhancerSession = session
-            ModelSlot.SPEC_HEAD -> specHeadSession = session
-            ModelSlot.DENOISER -> denoiserSession = session
-        }
-    }
-
-    private fun closeSessionForSlot(slot: ModelSlot) {
-        when (slot) {
-            ModelSlot.ENHANCER -> { enhancerSession?.close(); enhancerSession = null }
-            ModelSlot.SPEC_HEAD -> { specHeadSession?.close(); specHeadSession = null }
-            ModelSlot.DENOISER -> { denoiserSession?.close(); denoiserSession = null }
-        }
-    }
-
-    fun closeAllSessions() {
+    fun closeSession() {
         runCatching { enhancerSession?.close() }
-        runCatching { specHeadSession?.close() }
-        runCatching { denoiserSession?.close() }
         enhancerSession = null
-        specHeadSession = null
-        denoiserSession = null
     }
 
-    private fun saveSlotPointer(slot: ModelSlot, storedFileName: String, displayName: String) {
-        metaFile(slot).writeText("$storedFileName\n$displayName")
+    private fun saveDisplayName(displayName: String) {
+        metaFile.writeText(displayName)
     }
 
-    private fun findExistingSlotFile(slot: ModelSlot): File? {
-        val meta = metaFile(slot)
-        if (meta.exists()) {
-            val stored = meta.readLines().firstOrNull()?.trim()
-            if (!stored.isNullOrEmpty()) {
-                val candidate = File(modelDir, stored)
-                if (candidate.exists()) return candidate
-            }
-        }
-        val legacy = File(modelDir, slotFileName(slot))
-        return legacy.takeIf { it.exists() }
-    }
-
-    private fun readSavedDisplayName(slot: ModelSlot): String? {
-        val meta = metaFile(slot)
-        if (!meta.exists()) return null
-        val lines = meta.readLines()
-        return lines.getOrNull(1)?.takeIf { it.isNotBlank() } ?: lines.firstOrNull()
-    }
-
-    private fun findSidecarFile(onnxFile: File): File? {
-        val exact = File(onnxFile.parentFile, "${onnxFile.name}.data")
-        if (exact.exists()) return exact
-        val alt = File(onnxFile.parentFile, "${onnxFile.nameWithoutExtension}.data")
-        return alt.takeIf { it.exists() }
+    private fun readSavedDisplayName(): String? {
+        if (!metaFile.exists()) return null
+        return metaFile.readText().trim().takeIf { it.isNotEmpty() }
     }
 
     private fun copyUriToFile(uri: Uri, target: File) {
@@ -855,11 +874,8 @@ class LavaSRProcessor(private val context: Context) {
         } ?: error("ফাইল কপি করা যায়নি")
     }
 
-    private fun sanitizeFileName(raw: String): String =
-        raw.replace(Regex("[^a-zA-Z0-9._\\-]"), "_")
-
     private fun queryDisplayName(uri: Uri): String {
-        var name = "model.onnx"
+        var name = "enhancer.onnx"
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -869,13 +885,15 @@ class LavaSRProcessor(private val context: Context) {
         return name
     }
 
-    private fun buildState(statusMessage: String? = null): ModelRegistryState = ModelRegistryState(
-        enhancer = slotMetadata[ModelSlot.ENHANCER],
-        specHead = slotMetadata[ModelSlot.SPEC_HEAD],
-        denoiser = slotMetadata[ModelSlot.DENOISER],
+    private fun buildState(
+        statusMessage: String? = null,
+        lastErrorDebug: String? = null
+    ): ModelRegistryState = ModelRegistryState(
+        model = modelInfo,
         backend = currentBackend,
         activeBackendLabel = activeBackendLabel,
         cpuThreads = currentThreads,
-        statusMessage = statusMessage
+        statusMessage = statusMessage,
+        lastErrorDebug = lastErrorDebug
     )
 }

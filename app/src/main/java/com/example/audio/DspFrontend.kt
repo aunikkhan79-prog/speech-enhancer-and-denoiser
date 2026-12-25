@@ -279,19 +279,162 @@ object DspFrontend {
     }
 
     /**
+     * Exact 12 kHz frequency-domain merge for standalone LavaSR v2 (`enhancer.onnx`):
+     * - Computes STFT of the resampled 48 kHz signal (low-band source: 0 Hz .. ~12 kHz)
+     * - Converts predicted `(mag, phase)` spectrogram into complex high-band spectrum (above ~12 kHz)
+     * - Applies a smooth raised-cosine crossover transition around [crossoverHz] (default 12,000 Hz)
+     * - Inverts merged complex spectrum via overlap-add ISTFT to clean 48 kHz mono float PCM.
+     */
+    fun merge12kHzAndIstft(
+        resampled48k: FloatArray,
+        predMag: Array<FloatArray>,
+        predPhase: Array<FloatArray>,
+        nFft: Int,
+        hop: Int,
+        crossoverHz: Float = 12_000f,
+        transitionWidthHz: Float = 1_600f,
+        highBandGain: Float = 1.0f
+    ): FloatArray {
+        val origStft = stft(resampled48k, nFft = nFft, hop = hop)
+        val nBins = nFft / 2 + 1
+        val outFrames = origStft.frames
+        val predFrames = minOf(predMag.size, predPhase.size)
+
+        val mergedRe = Array(outFrames) { FloatArray(nBins) }
+        val mergedIm = Array(outFrames) { FloatArray(nBins) }
+
+        val lowEdgeHz = (crossoverHz - transitionWidthHz / 2f).coerceAtLeast(1_000f)
+        val highEdgeHz = (crossoverHz + transitionWidthHz / 2f).coerceAtMost(VOCOS_SR / 2f)
+        val binHz = VOCOS_SR.toFloat() / nFft.toFloat()
+
+        // Precompute smooth raised-cosine crossover weights per frequency bin
+        val highWeights = FloatArray(nBins) { k ->
+            val freq = k * binHz
+            when {
+                freq <= lowEdgeHz -> 0f
+                freq >= highEdgeHz -> 1f
+                else -> {
+                    val t = (freq - lowEdgeHz) / (highEdgeHz - lowEdgeHz)
+                    (0.5 * (1.0 - cos(PI * t))).toFloat()
+                }
+            }
+        }
+
+        val gain = highBandGain.coerceIn(0f, 1.5f)
+
+        for (t in 0 until outFrames) {
+            val oRe = origStft.realBins[t]
+            val oIm = origStft.imagBins[t]
+            val hasPred = t < predFrames
+
+            if (!hasPred) {
+                System.arraycopy(oRe, 0, mergedRe[t], 0, nBins)
+                System.arraycopy(oIm, 0, mergedIm[t], 0, nBins)
+                continue
+            }
+
+            val mRow = predMag[t]
+            val pRow = predPhase[t]
+            val availBins = minOf(nBins, mRow.size, pRow.size)
+
+            for (k in 0 until availBins) {
+                val wHigh = highWeights[k]
+                if (wHigh <= 0f) {
+                    // Pure low-band from resampled 48 kHz signal
+                    mergedRe[t][k] = oRe[k]
+                    mergedIm[t][k] = oIm[k]
+                } else {
+                    val mag = mRow[k].coerceIn(0f, 100f) * gain
+                    val ph = pRow[k]
+                    val pRe = mag * cos(ph)
+                    val pIm = mag * sin(ph)
+                    if (wHigh >= 1f) {
+                        mergedRe[t][k] = pRe
+                        mergedIm[t][k] = pIm
+                    } else {
+                        val wLow = 1f - wHigh
+                        mergedRe[t][k] = oRe[k] * wLow + pRe * wHigh
+                        mergedIm[t][k] = oIm[k] * wLow + pIm * wHigh
+                    }
+                }
+            }
+            for (k in availBins until nBins) {
+                mergedRe[t][k] = oRe[k]
+                mergedIm[t][k] = oIm[k]
+            }
+        }
+
+        val reconstructed = istft(
+            realBins = mergedRe,
+            imagBins = mergedIm,
+            nFft = nFft,
+            hop = hop,
+            outputLength = resampled48k.size
+        )
+
+        for (i in reconstructed.indices) {
+            reconstructed[i] = softLimit(reconstructed[i])
+        }
+        return reconstructed
+    }
+
+    /**
+     * Gentle spectral-gate noise reduction applied in low-power frames when the user enables
+     * the Denoise toggle on the single standalone enhancer.onnx model (no separate denoiser file needed).
+     */
+    fun lightSpectralDenoise(signal: FloatArray, sampleRate: Int): FloatArray {
+        if (signal.size < 1024) return signal
+        val nFft = if (sampleRate >= 40_000) 1024 else 512
+        val hop = nFft / 2
+        val stftRes = stft(signal, nFft = nFft, hop = hop)
+        val nBins = nFft / 2 + 1
+        val frames = stftRes.frames
+
+        // Estimate per-bin noise floor from the 15th percentile energy across frames
+        val noiseFloor = FloatArray(nBins)
+        val binMags = FloatArray(frames)
+        val pIdx = (frames * 0.15f).toInt().coerceIn(0, frames - 1)
+        for (k in 0 until nBins) {
+            for (t in 0 until frames) {
+                val re = stftRes.realBins[t][k]
+                val im = stftRes.imagBins[t][k]
+                binMags[t] = sqrt(re * re + im * im)
+            }
+            binMags.sort()
+            noiseFloor[k] = binMags[pIdx]
+        }
+
+        // Smooth Wiener-like attenuation keeping speech harmonics natural
+        val overSub = 1.35f
+        val minGain = 0.18f
+        for (t in 0 until frames) {
+            for (k in 0 until nBins) {
+                val re = stftRes.realBins[t][k]
+                val im = stftRes.imagBins[t][k]
+                val mag = sqrt(re * re + im * im)
+                val gain = if (mag > 1e-6f) {
+                    ((mag - overSub * noiseFloor[k]) / mag).coerceIn(minGain, 1f)
+                } else minGain
+                stftRes.realBins[t][k] = re * gain
+                stftRes.imagBins[t][k] = im * gain
+            }
+        }
+        return istft(stftRes.realBins, stftRes.imagBins, nFft, hop, signal.size)
+    }
+
+    /**
      * Linkwitz-Riley-inspired crossover blend between original low-band speech
-     * and enhanced high-frequency harmonic extension from LavaSR v2.
+     * and enhanced high-frequency harmonic extension.
      */
     fun crossoverBlend(
         original48k: FloatArray,
         enhanced48k: FloatArray,
-        crossoverHz: Float = 3800f,
+        crossoverHz: Float = 12_000f,
         blendStrength: Float = 0.85f
     ): FloatArray {
         val len = minOf(original48k.size, enhanced48k.size)
         if (len == 0) return enhanced48k
 
-        // 2-pole cascaded Butterworth-like low-pass (approx LR4 slope)
         val rc = 1.0 / (2.0 * PI * crossoverHz)
         val dt = 1.0 / VOCOS_SR
         val alpha = (dt / (rc + dt)).toFloat()
@@ -314,7 +457,7 @@ object DspFrontend {
             lp2Enh += alpha * (lp1Enh - lp2Enh)
             val enhHigh = enh - lp2Enh
 
-            val merged = (lp2Orig * (1f - mix * 0.45f) + lp2Enh * (mix * 0.45f)) + enhHigh
+            val merged = (lp2Orig * (1f - mix * 0.25f) + lp2Enh * (mix * 0.25f)) + enhHigh
             out[i] = softLimit(enh * mix + merged * (1f - mix))
         }
         for (i in len until enhanced48k.size) {

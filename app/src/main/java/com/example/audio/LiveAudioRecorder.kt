@@ -42,7 +42,11 @@ class LiveAudioRecorder(private val context: Context) {
     ): Boolean {
         if (isRunning.get()) return false
 
-        val sr = if (sampleRate == 48_000) 48_000 else 16_000
+        val sr = when (sampleRate) {
+            48_000 -> 48_000
+            24_000 -> 24_000
+            else -> 16_000
+        }
         activeSampleRate = sr
         val minBuf = AudioRecord.getMinBufferSize(
             sr,

@@ -82,7 +82,6 @@ import com.example.R
 import com.example.audio.AppThemeMode
 import com.example.audio.AudioInputInfo
 import com.example.audio.InputTab
-import com.example.audio.ModelSlot
 import com.example.ui.components.ComparisonPanel
 import com.example.ui.components.ModelManagerSheet
 import com.example.ui.components.RecorderPanel
@@ -101,9 +100,6 @@ import java.util.Locale
 fun LavaSRScreen(viewModel: LavaSRViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
-
-    var pendingImportSlot by remember { mutableStateOf<ModelSlot?>(null) }
-    var pendingSidecarSlot by remember { mutableStateOf<ModelSlot?>(null) }
 
     // Check existing RECORD_AUDIO permission on launch
     LaunchedEffect(Unit) {
@@ -129,25 +125,12 @@ fun LavaSRScreen(viewModel: LavaSRViewModel) {
         }
     }
 
-    // SAF multi-document picker for .onnx + optional .onnx.data sidecar together
+    // SAF single-file picker for standalone enhancer.onnx (no sidecar required)
     val modelPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        val slot = pendingImportSlot
-        pendingImportSlot = null
-        if (slot != null && uris.isNotEmpty()) {
-            viewModel.importModel(slot, uris)
-        }
-    }
-
-    // SAF single picker to attach missing .onnx.data sidecar
-    val sidecarPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        val slot = pendingSidecarSlot
-        pendingSidecarSlot = null
-        if (slot != null && uri != null) {
-            viewModel.attachModelSidecar(slot, uri)
+        if (uri != null) {
+            viewModel.importModel(uri)
         }
     }
 
@@ -205,6 +188,7 @@ fun LavaSRScreen(viewModel: LavaSRViewModel) {
                             state.bannerMessage?.let { msg ->
                                 StatusBanner(
                                     message = msg,
+                                    debugDetails = state.bannerDebugDetails,
                                     isError = state.isErrorBanner,
                                     onDismiss = viewModel::dismissBanner
                                 )
@@ -286,15 +270,10 @@ fun LavaSRScreen(viewModel: LavaSRViewModel) {
         ModelManagerSheet(
             modelState = state.modelState,
             onDismiss = { viewModel.setModelSheetVisible(false) },
-            onImportSlot = { slot ->
-                pendingImportSlot = slot
+            onImportModel = {
                 modelPickerLauncher.launch(arrayOf("*/*"))
             },
-            onAttachSidecar = { slot ->
-                pendingSidecarSlot = slot
-                sidecarPickerLauncher.launch(arrayOf("*/*"))
-            },
-            onRemoveSlot = viewModel::removeModel,
+            onRemoveModel = viewModel::removeModel,
             onChangeBackend = viewModel::updateBackend
         )
     }
@@ -475,7 +454,6 @@ private fun LeftInputAndConfigColumn(
     // Processing Controls (Denoise + Batch/Chunk Mode for 4 GB RAM)
     ProcessingOptionsCard(
         denoiseEnabled = state.config.denoiseEnabled,
-        hasDenoiserModel = state.modelState.hasDenoiser,
         chunkModeEnabled = state.config.chunkModeEnabled,
         chunkSeconds = state.config.chunkSeconds,
         onToggleDenoise = viewModel::updateDenoise,
@@ -830,7 +808,6 @@ private fun LoadedAudioSummaryStrip(info: AudioInputInfo) {
 @Composable
 private fun ProcessingOptionsCard(
     denoiseEnabled: Boolean,
-    hasDenoiserModel: Boolean,
     chunkModeEnabled: Boolean,
     chunkSeconds: Int,
     onToggleDenoise: (Boolean) -> Unit,
@@ -868,11 +845,7 @@ private fun ProcessingOptionsCard(
                         style = MaterialTheme.typography.titleSmall
                     )
                     Text(
-                        text = if (hasDenoiserModel) {
-                            stringResource(R.string.denoise_desc)
-                        } else {
-                            "সক্রিয় করতে ঐচ্ছিক Denoiser ONNX মডেল ইমপোর্ট করুন"
-                        },
+                        text = stringResource(R.string.denoise_desc),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -957,6 +930,7 @@ private fun ProcessingOptionsCard(
 @Composable
 private fun StatusBanner(
     message: String,
+    debugDetails: String?,
     isError: Boolean,
     onDismiss: () -> Unit
 ) {
@@ -971,25 +945,48 @@ private fun StatusBanner(
         ),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.weight(1f)
-            )
-            IconButton(onClick = onDismiss) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "বার্তা বন্ধ করুন",
-                    tint = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(18.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.weight(1f)
                 )
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "বার্তা বন্ধ করুন",
+                        tint = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            if (isError && !debugDetails.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.9f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 10.dp)
+                ) {
+                    Text(
+                        text = debugDetails,
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
             }
         }
     }

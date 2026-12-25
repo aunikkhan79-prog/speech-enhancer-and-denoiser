@@ -10,7 +10,7 @@
     <string name="pick_audio_button">অডিও ফাইল খুলুন</string>
     <string name="change_audio_button">অন্য ফাইল নিন</string>
     <string name="denoise_title">নয়েজ দূর করুন (Denoise)</string>
-    <string name="denoise_desc">UL-UNAS ডিনয়েজার ব্যবহার করে ব্যাকগ্রাউন্ড নয়েজ কমান</string>
+    <string name="denoise_desc">enhancer.onnx-এর আগে হালকা স্পেকট্রাল নয়েজ রিডাকশন চালান</string>
     <string name="chunk_mode_title">ব্যাচ / চাঙ্ক মোড (৪ GB RAM)</string>
     <string name="chunk_mode_desc">বড় অডিও ওভারল্যাপিং চাঙ্কে প্রসেস করে OutOfMemoryError এড়ান</string>
     <string name="enhance_button">LavaSR v2 দিয়ে উন্নত করুন</string>

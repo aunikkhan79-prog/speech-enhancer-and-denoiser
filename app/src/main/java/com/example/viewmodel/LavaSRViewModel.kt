@@ -11,10 +11,10 @@ import com.example.audio.AudioInputInfo
 import com.example.audio.EnhancedOutputInfo
 import com.example.audio.ExecutionBackend
 import com.example.audio.InputTab
+import com.example.audio.LavaSRDiagnosticException
 import com.example.audio.LavaSRProcessor
 import com.example.audio.LiveAudioRecorder
 import com.example.audio.ModelRegistryState
-import com.example.audio.ModelSlot
 import com.example.audio.PlaybackState
 import com.example.audio.ProcessingConfig
 import com.example.audio.ProcessingProgress
@@ -45,6 +45,7 @@ data class LavaSRUiState(
     val playbackState: PlaybackState = PlaybackState(),
     val isExporting: Boolean = false,
     val bannerMessage: String? = null,
+    val bannerDebugDetails: String? = null,
     val isErrorBanner: Boolean = false
 )
 
@@ -64,7 +65,7 @@ class LavaSRViewModel(application: Application) : AndroidViewModel(application) 
                 AppThemeMode.valueOf(prefs.getString("theme_mode", AppThemeMode.DARK.name)!!)
             }.getOrDefault(AppThemeMode.DARK),
             config = ProcessingConfig(
-                denoiseEnabled = prefs.getBoolean("denoise_enabled", true),
+                denoiseEnabled = prefs.getBoolean("denoise_enabled", false),
                 chunkModeEnabled = prefs.getBoolean("chunk_mode", true),
                 chunkSeconds = prefs.getInt("chunk_seconds", 6)
             )
@@ -79,7 +80,7 @@ class LavaSRViewModel(application: Application) : AndroidViewModel(application) 
         val savedThreads = prefs.getInt("cpu_threads", 2).coerceIn(1, 4)
 
         viewModelScope.launch {
-            val loaded = processor.loadCachedModels(savedBackend, savedThreads)
+            val loaded = processor.loadCachedModel(savedBackend, savedThreads)
             _uiState.update { it.copy(modelState = loaded) }
         }
     }
@@ -106,15 +107,21 @@ class LavaSRViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun dismissBanner() {
-        _uiState.update { it.copy(bannerMessage = null, isErrorBanner = false) }
+        _uiState.update {
+            it.copy(bannerMessage = null, bannerDebugDetails = null, isErrorBanner = false)
+        }
     }
 
     private fun showInfo(msg: String) {
-        _uiState.update { it.copy(bannerMessage = msg, isErrorBanner = false) }
+        _uiState.update {
+            it.copy(bannerMessage = msg, bannerDebugDetails = null, isErrorBanner = false)
+        }
     }
 
-    private fun showError(msg: String) {
-        _uiState.update { it.copy(bannerMessage = msg, isErrorBanner = true) }
+    private fun showError(msg: String, debugDetails: String? = null) {
+        _uiState.update {
+            it.copy(bannerMessage = msg, bannerDebugDetails = debugDetails, isErrorBanner = true)
+        }
     }
 
     fun updateDenoise(enabled: Boolean) {
@@ -133,48 +140,43 @@ class LavaSRViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(config = it.config.copy(chunkSeconds = clamped)) }
     }
 
-    fun importModel(slot: ModelSlot, uris: List<Uri>) {
-        if (uris.isEmpty()) return
+    fun importModel(uri: Uri) {
         viewModelScope.launch {
             _uiState.update {
-                it.copy(modelState = it.modelState.copy(isImporting = true, statusMessage = null))
+                it.copy(
+                    modelState = it.modelState.copy(
+                        isImporting = true,
+                        statusMessage = null,
+                        lastErrorDebug = null
+                    )
+                )
             }
-            val result = processor.importModelUris(slot, uris)
+            val result = processor.importModelUri(uri)
             result.onSuccess { newState ->
                 _uiState.update { it.copy(modelState = newState.copy(isImporting = false)) }
-                showInfo(newState.statusMessage ?: "ONNX মডেল সফলভাবে লোড হয়েছে")
+                showInfo(newState.statusMessage ?: "enhancer.onnx সফলভাবে লোড হয়েছে")
             }.onFailure { err ->
+                val diag = if (err is LavaSRDiagnosticException) err.debugDetails else err.localizedMessage
+                val userMsg = if (err is LavaSRDiagnosticException) err.userMessageBn else {
+                    err.localizedMessage ?: "ONNX মডেল ইমপোর্ট ব্যর্থ হয়েছে"
+                }
                 _uiState.update {
                     it.copy(
                         modelState = it.modelState.copy(
                             isImporting = false,
-                            statusMessage = err.localizedMessage
+                            statusMessage = userMsg,
+                            lastErrorDebug = diag
                         )
                     )
                 }
-                showError(err.localizedMessage ?: "ONNX মডেল ইমপোর্ট ব্যর্থ হয়েছে")
+                showError(userMsg, diag)
             }
         }
     }
 
-    fun attachModelSidecar(slot: ModelSlot, uri: Uri) {
+    fun removeModel() {
         viewModelScope.launch {
-            _uiState.update { it.copy(modelState = it.modelState.copy(isImporting = true)) }
-            processor.attachSidecarData(slot, uri)
-                .onSuccess { newState ->
-                    _uiState.update { it.copy(modelState = newState.copy(isImporting = false)) }
-                    showInfo(newState.statusMessage ?: ".onnx.data যুক্ত হয়েছে")
-                }
-                .onFailure { err ->
-                    _uiState.update { it.copy(modelState = it.modelState.copy(isImporting = false)) }
-                    showError(err.localizedMessage ?: ".onnx.data যুক্ত করা যায়নি")
-                }
-        }
-    }
-
-    fun removeModel(slot: ModelSlot) {
-        viewModelScope.launch {
-            val updated = processor.removeModel(slot)
+            val updated = processor.removeModel()
             _uiState.update { it.copy(modelState = updated) }
         }
     }
@@ -224,7 +226,11 @@ class LavaSRViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setRecorderSampleRate(sampleRate: Int) {
         if (_uiState.value.recorderState.status != RecorderStatus.IDLE) return
-        val sr = if (sampleRate == 48_000) 48_000 else 16_000
+        val sr = when (sampleRate) {
+            48_000 -> 48_000
+            24_000 -> 24_000
+            else -> 16_000
+        }
         _uiState.update { it.copy(recorderState = it.recorderState.copy(sampleRate = sr)) }
     }
 
@@ -362,8 +368,19 @@ class LavaSRViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update { it.copy(progress = ProcessingProgress(isProcessing = false)) }
                     showInfo("প্রসেসিং বাতিল করা হয়েছে")
                 } else {
-                    _uiState.update { it.copy(progress = ProcessingProgress(isProcessing = false)) }
-                    showError(err.localizedMessage ?: "ONNX প্রসেসিং ব্যর্থ হয়েছে")
+                    val userMsg = if (err is LavaSRDiagnosticException) err.userMessageBn else {
+                        err.localizedMessage ?: "ONNX প্রসেসিং ব্যর্থ হয়েছে"
+                    }
+                    val diag = if (err is LavaSRDiagnosticException) err.debugDetails else {
+                        "${err::class.java.simpleName}: ${err.localizedMessage ?: err.message ?: "Unknown"}"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            progress = ProcessingProgress(isProcessing = false),
+                            modelState = it.modelState.copy(lastErrorDebug = diag)
+                        )
+                    }
+                    showError(userMsg, diag)
                 }
             }
         }
@@ -480,6 +497,6 @@ class LavaSRViewModel(application: Application) : AndroidViewModel(application) 
         processingJob?.cancel()
         recorder.release()
         abPlayer.release()
-        processor.closeAllSessions()
+        processor.closeSession()
     }
 }

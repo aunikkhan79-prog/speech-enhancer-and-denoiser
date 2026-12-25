@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,7 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Memory
@@ -43,9 +44,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.audio.ExecutionBackend
+import com.example.audio.ModelInfo
 import com.example.audio.ModelRegistryState
-import com.example.audio.ModelSlot
-import com.example.audio.ModelSlotInfo
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.SignalEnhancedDark
 
@@ -54,9 +54,8 @@ import com.example.ui.theme.SignalEnhancedDark
 fun ModelManagerSheet(
     modelState: ModelRegistryState,
     onDismiss: () -> Unit,
-    onImportSlot: (ModelSlot) -> Unit,
-    onAttachSidecar: (ModelSlot) -> Unit,
-    onRemoveSlot: (ModelSlot) -> Unit,
+    onImportModel: () -> Unit,
+    onRemoveModel: () -> Unit,
     onChangeBackend: (ExecutionBackend, Int) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -105,7 +104,7 @@ fun ModelManagerSheet(
             if (modelState.isImporting) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = "ONNX মডেল ক্যাশ করা হচ্ছে এবং টেনসর যাচাই চলছে...",
+                        text = "enhancer.onnx ক্যাশ ও টেনসর যাচাই চলছে...",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -113,43 +112,66 @@ fun ModelManagerSheet(
                 }
             }
 
-            // Helpful repo guide
+            // Single standalone model guide
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
             ) {
                 Text(
-                    text = "APK ছোট রাখতে মডেল বান্ডেল করা হয়নি। github.com/ysharma3501/LavaSR থেকে এক্সপোর্ট করা .onnx ফাইল (এবং থাকলে .onnx.data ফাইল একসাথে) একবার ইমপোর্ট করলেই লোকাল স্টোরেজে ক্যাশ হয়ে থাকবে।",
+                    text = "শুধুমাত্র একক standalone enhancer.onnx (~56.5 MB, LavaSR v2 Vocos — huggingface.co/stellars/velvet-voice-small-onnx) নির্বাচন করুন। কোনো .onnx.data ফাইল বা আলাদা ৩টি মডেলের প্রয়োজন নেই।",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.padding(12.dp)
                 )
             }
 
-            // Slot cards
-            ModelSlotCard(
-                slot = ModelSlot.ENHANCER,
-                info = modelState.enhancer,
-                onImport = { onImportSlot(ModelSlot.ENHANCER) },
-                onAttachSidecar = { onAttachSidecar(ModelSlot.ENHANCER) },
-                onRemove = { onRemoveSlot(ModelSlot.ENHANCER) }
+            // Single Model Card + Live Tensor Inspector
+            StandaloneModelCard(
+                info = modelState.model,
+                onImport = onImportModel,
+                onRemove = onRemoveModel
             )
 
-            ModelSlotCard(
-                slot = ModelSlot.SPEC_HEAD,
-                info = modelState.specHead,
-                onImport = { onImportSlot(ModelSlot.SPEC_HEAD) },
-                onAttachSidecar = { onAttachSidecar(ModelSlot.SPEC_HEAD) },
-                onRemove = { onRemoveSlot(ModelSlot.SPEC_HEAD) }
-            )
-
-            ModelSlotCard(
-                slot = ModelSlot.DENOISER,
-                info = modelState.denoiser,
-                onImport = { onImportSlot(ModelSlot.DENOISER) },
-                onAttachSidecar = { onAttachSidecar(ModelSlot.DENOISER) },
-                onRemove = { onRemoveSlot(ModelSlot.DENOISER) }
-            )
+            // Runtime Error / Debug box if any load or inference failure occurred
+            if (!modelState.lastErrorDebug.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.1f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.BugReport,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "ডিবাগ ত্রুটি তথ্য (Error / Tensor Debug)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        Text(
+                            text = modelState.lastErrorDebug,
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        )
+                    }
+                }
+            }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
@@ -203,11 +225,9 @@ fun ModelManagerSheet(
 }
 
 @Composable
-private fun ModelSlotCard(
-    slot: ModelSlot,
-    info: ModelSlotInfo?,
+private fun StandaloneModelCard(
+    info: ModelInfo?,
     onImport: () -> Unit,
-    onAttachSidecar: () -> Unit,
     onRemove: () -> Unit
 ) {
     Surface(
@@ -215,7 +235,7 @@ private fun ModelSlotCard(
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(
             1.dp,
-            if (info != null) SignalEnhancedDark.copy(alpha = 0.5f)
+            if (info != null) SignalEnhancedDark.copy(alpha = 0.55f)
             else MaterialTheme.colorScheme.outlineVariant
         )
     ) {
@@ -223,7 +243,7 @@ private fun ModelSlotCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -244,20 +264,23 @@ private fun ModelSlotCard(
                             )
                         }
                         Text(
-                            text = slot.titleBn,
+                            text = "একক enhancer.onnx (LavaSR v2)",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                     Text(
-                        text = slot.subtitleBn,
+                        text = "Standalone Vocos মডেল • 24 kHz → 48 kHz (12 kHz merge)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
                 if (info != null) {
-                    IconButton(onClick = onRemove) {
+                    IconButton(
+                        onClick = onRemove,
+                        modifier = Modifier.testTag("remove_model_button")
+                    ) {
                         Icon(
                             Icons.Rounded.DeleteOutline,
                             contentDescription = "মডেল মুছুন",
@@ -268,83 +291,99 @@ private fun ModelSlotCard(
             }
 
             if (info != null) {
+                // Detailed dynamic tensor inspector
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLowest
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
                             text = "${info.fileName} • ${formatFileSize(info.sizeBytes)}",
                             fontFamily = JetBrainsMono,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "মোড: ${info.detectedModeLabel}" +
-                                if (info.hasExternalData) " (+ .data)" else "",
+                            text = info.detectedModeLabel,
                             style = MaterialTheme.typography.bodySmall,
                             color = SignalEnhancedDark
                         )
-                        info.inputs.firstOrNull()?.let { tensor ->
+                        Text(
+                            text = "Input rate: ${formatSampleRateKhz(info.detectedInputRateHz)} → Output: 48 kHz",
+                            fontFamily = JetBrainsMono,
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "শনাক্তকৃত টেনসর ইনফো (Debug):",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
                             Text(
-                                text = "in: ${tensor.name} ${tensor.formattedShape()}",
+                                text = "Inputs (${info.inputs.size}):",
                                 fontFamily = JetBrainsMono,
                                 fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
                             )
-                        }
-                        info.outputs.firstOrNull()?.let { tensor ->
+                            info.inputs.forEach { t ->
+                                Text(
+                                    text = "  • ${t.oneLineSummary()}",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(Modifier.height(2.dp))
                             Text(
-                                text = "out: ${tensor.name} ${tensor.formattedShape()}",
+                                text = "Outputs (${info.outputs.size}):",
                                 fontFamily = JetBrainsMono,
                                 fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
                             )
+                            info.outputs.forEach { t ->
+                                Text(
+                                    text = "  • ${t.oneLineSummary()}",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            OutlinedButton(
+                onClick = onImport,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("import_enhancer_button")
             ) {
-                OutlinedButton(
-                    onClick = onImport,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("import_${slot.filePrefix}_button")
-                ) {
-                    Icon(
-                        Icons.Rounded.UploadFile,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (info == null) "ইমপোর্ট করুন" else "পরিবর্তন")
-                }
-
-                if (info != null && !info.hasExternalData && slot != ModelSlot.DENOISER) {
-                    OutlinedButton(
-                        onClick = onAttachSidecar,
-                        modifier = Modifier.height(48.dp)
-                    ) {
-                        Icon(
-                            Icons.Rounded.AddCircleOutline,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(".data", fontFamily = JetBrainsMono, fontSize = 12.sp)
-                    }
-                }
+                Icon(
+                    Icons.Rounded.UploadFile,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(if (info == null) "enhancer.onnx নির্বাচন করুন" else "অন্য .onnx ফাইল পরিবর্তন করুন")
             }
         }
     }

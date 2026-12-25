@@ -108,7 +108,7 @@ fun RecorderPanel(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(
                             selected = recorderState.sampleRate == 16_000,
                             onClick = { onSampleRateChange(16_000) },
@@ -117,10 +117,23 @@ fun RecorderPanel(
                                 Text(
                                     "16 kHz",
                                     fontFamily = JetBrainsMono,
-                                    fontSize = 12.sp
+                                    fontSize = 11.sp
                                 )
                             },
                             modifier = Modifier.testTag("sr_16k_chip")
+                        )
+                        FilterChip(
+                            selected = recorderState.sampleRate == 24_000,
+                            onClick = { onSampleRateChange(24_000) },
+                            enabled = recorderState.status == RecorderStatus.IDLE,
+                            label = {
+                                Text(
+                                    "24 kHz",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 11.sp
+                                )
+                            },
+                            modifier = Modifier.testTag("sr_24k_chip")
                         )
                         FilterChip(
                             selected = recorderState.sampleRate == 48_000,
@@ -130,7 +143,7 @@ fun RecorderPanel(
                                 Text(
                                     "48 kHz",
                                     fontFamily = JetBrainsMono,
-                                    fontSize = 12.sp
+                                    fontSize = 11.sp
                                 )
                             },
                             modifier = Modifier.testTag("sr_48k_chip")

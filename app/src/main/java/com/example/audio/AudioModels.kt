@@ -12,24 +12,6 @@ enum class ExecutionBackend(val labelBn: String) {
     NNAPI("NNAPI (অ্যাক্সিলারেটেড)")
 }
 
-enum class ModelSlot(val filePrefix: String, val titleBn: String, val subtitleBn: String) {
-    ENHANCER(
-        filePrefix = "enhancer",
-        titleBn = "মূল Enhancer ONNX (আবশ্যক)",
-        subtitleBn = "একক LavaSR v2 .onnx অথবা enhancer_backbone.onnx"
-    ),
-    SPEC_HEAD(
-        filePrefix = "spec_head",
-        titleBn = "Spec Head ONNX (ঐচ্ছিক)",
-        subtitleBn = "Split মোডের জন্য enhancer_spec_head.onnx"
-    ),
-    DENOISER(
-        filePrefix = "denoiser",
-        titleBn = "Denoiser ONNX (ঐচ্ছিক)",
-        subtitleBn = "UL-UNAS / denoiser_core_legacy_fixed63.onnx"
-    )
-}
-
 enum class AppThemeMode(val labelBn: String) {
     SYSTEM("সিস্টেম"),
     DARK("ডার্ক"),
@@ -45,6 +27,8 @@ data class TensorDescriptor(
         if (it < 0) "dyn" else it.toString()
     }
 
+    fun oneLineSummary(): String = "$name : $elementType ${formattedShape()}"
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is TensorDescriptor) return false
@@ -59,29 +43,31 @@ data class TensorDescriptor(
     }
 }
 
-data class ModelSlotInfo(
-    val slot: ModelSlot,
+data class ModelInfo(
     val fileName: String,
     val sizeBytes: Long,
-    val hasExternalData: Boolean,
-    val externalDataName: String? = null,
     val inputs: List<TensorDescriptor> = emptyList(),
     val outputs: List<TensorDescriptor> = emptyList(),
-    val detectedModeLabel: String = ""
-)
+    val detectedInputRateHz: Int = 24_000,
+    val detectedModeLabel: String = "LavaSR v2 Standalone (enhancer.onnx)"
+) {
+    fun debugSchemaSummary(): String {
+        val inLines = if (inputs.isEmpty()) "  (none)" else inputs.joinToString("\n") { "  • ${it.oneLineSummary()}" }
+        val outLines = if (outputs.isEmpty()) "  (none)" else outputs.joinToString("\n") { "  • ${it.oneLineSummary()}" }
+        return "Inputs (${inputs.size}):\n$inLines\nOutputs (${outputs.size}):\n$outLines"
+    }
+}
 
 data class ModelRegistryState(
-    val enhancer: ModelSlotInfo? = null,
-    val specHead: ModelSlotInfo? = null,
-    val denoiser: ModelSlotInfo? = null,
+    val model: ModelInfo? = null,
     val backend: ExecutionBackend = ExecutionBackend.CPU,
     val activeBackendLabel: String = "CPU",
     val cpuThreads: Int = 2,
     val isImporting: Boolean = false,
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val lastErrorDebug: String? = null
 ) {
-    val isReady: Boolean get() = enhancer != null
-    val hasDenoiser: Boolean get() = denoiser != null
+    val isReady: Boolean get() = model != null
 }
 
 data class AudioInputInfo(
@@ -123,11 +109,12 @@ data class AudioInputInfo(
 }
 
 data class ProcessingConfig(
-    val denoiseEnabled: Boolean = true,
+    val denoiseEnabled: Boolean = false,
     val chunkModeEnabled: Boolean = true,
     val chunkSeconds: Int = 6,
     val overlapMs: Int = 250,
-    val spectralBlendRatio: Float = 0.85f
+    val crossoverHz: Float = 12_000f,
+    val spectralBlendRatio: Float = 1.0f
 )
 
 data class ProcessingProgress(
@@ -201,7 +188,7 @@ enum class RecorderStatus {
 
 data class RecorderState(
     val status: RecorderStatus = RecorderStatus.IDLE,
-    val sampleRate: Int = 16_000,
+    val sampleRate: Int = 24_000,
     val elapsedMs: Long = 0L,
     val livePeaks: FloatArray = FloatArray(72),
     val currentLevel: Float = 0f,
