@@ -1,0 +1,6 @@
+{
+  "name": "LavaSR",
+  "description": "অফলাইন LavaSR v2 ONNX স্পিচ রেস্টোরেশন ও ৪৮ kHz অডিও এনহ্যান্সার",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
